@@ -1,0 +1,6 @@
+● timetrek.service - TimeTrek Streamlit Clip Builder
+     Loaded: loaded (/etc/systemd/system/timetrek.service; disabled; vendor preset: enabled)
+     Active: activating (auto-restart) (Result: exit-code) since Sat 2025-11-15 03:43:08 UTC; 10ms ago
+    Process: 29294 ExecStart=/opt/timetrek/venv/bin/python -m streamlit run app.py --server.port 8501 --server.address 0.0.0.0 [0;1;31m(code=exited, status=203/EXEC)[0m
+   Main PID: 29294 (code=exited, status=203/EXEC)
+        CPU: 1ms

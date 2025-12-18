@@ -1,0 +1,905 @@
+import json
+import random
+import os
+import re
+from pathlib import Path
+
+import requests
+import streamlit as st
+from openai import OpenAI
+
+# ------------------------------------------------------------
+# Config & setup
+# ------------------------------------------------------------
+
+BASE_DIR = Path("/opt/timetrek")
+CLIPS_DIR = BASE_DIR / "clips"
+DIRECTOR_DIR = BASE_DIR / "director_presets"
+
+RUNPOD_API_URL = "https://e1dubhdk3jetn4-8288.proxy.runpod.net"
+
+CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+DIRECTOR_DIR.mkdir(parents=True, exist_ok=True)
+
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+openai_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+# ------------------------------------------------------------
+# Director presets ("Director's Bible")
+# ------------------------------------------------------------
+
+DEFAULT_DIRECTORS = {
+    "Studio Default": {
+        "camera_movement": "Slow cinematic dolly, gentle parallax, minimal shake.",
+        "color_grade": "Neutral cinematic, slightly warm highlights, deep but clean shadows.",
+        "lens_style": "35mm lens look, shallow depth of field on characters.",
+        "lighting_style": "Soft directional key light, subtle rim light, natural ambient fill.",
+        "mood": "Optimistic, inviting, gently dramatic.",
+    },
+    "Peter Jackson": {
+        "camera_movement": "Epic sweeping crane and dolly shots, wide establishing views.",
+        "color_grade": "Rich high-contrast fantasy, warm skin tones, cool distant mountains.",
+        "lens_style": "Mix of wide lenses for grandeur and medium shots for character focus.",
+        "lighting_style": "Golden hour glows, volumetric light through atmosphere.",
+        "mood": "Mythic, adventurous, heroic scale.",
+    },
+    "Quentin Tarantino": {
+        "camera_movement": "Deliberate, stylized tracking shots, occasional snap zooms.",
+        "color_grade": "Punchy colors, strong contrast, retro film vibes.",
+        "lens_style": "Medium lenses, sometimes slightly wide for stylized perspective.",
+        "lighting_style": "Hard light, bold shadows, neon and practicals emphasized.",
+        "mood": "Tense, playful, stylish, slightly surreal.",
+    },
+    "Ken Burns": {
+        "camera_movement": "Slow pans and zooms across still or minimal motion scenes.",
+        "color_grade": "Soft, documentary style, slightly desaturated.",
+        "lens_style": "Neutral lens look, everything in comfortable focus.",
+        "lighting_style": "Even, natural, unobtrusive lighting.",
+        "mood": "Reflective, historical, educational.",
+    },
+}
+
+
+def load_director_presets():
+    presets = DEFAULT_DIRECTORS.copy()
+    for path in DIRECTOR_DIR.glob("*.json"):
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            name = data.get("name") or path.stem
+            presets[name] = data.get("profile", {})
+        except Exception:
+            continue
+    return presets
+
+
+def save_director_preset(name: str, profile: dict):
+    payload = {"name": name, "profile": profile}
+    out_path = DIRECTOR_DIR / f"{name.replace(' ', '_')}.json"
+    with out_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+# ------------------------------------------------------------
+# Comfy prompt builder
+# ------------------------------------------------------------
+
+def build_comfy_prompt_from_clip(clip: dict) -> dict:
+    """
+    Turn our TimeTrek clip dict into a minimal ComfyUI graph:
+
+    - Node "2": WanTextToVideoApi
+    - Node "7": SaveVideo
+    """
+    story = clip.get("story", "")
+
+    # director.profile is a dict – stringify safely
+    director_profile = clip.get("director", {}).get("profile", {})
+    try:
+        director_text = json.dumps(director_profile, ensure_ascii=False)
+    except Exception:
+        director_text = str(director_profile)
+
+    # Combine story + director profile into a single positive prompt
+    positive = (story + "\n\n" + director_text).strip()
+
+    # Negative prompt: use hint to discourage speech / lipsync when needed
+    audio_cfg = clip.get("audio", {})
+    negative_parts = []
+    if not audio_cfg.get("has_spoken_audio", False):
+        hint = audio_cfg.get(
+            "no_speech_prompt_hint",
+            "no subtitles, no on-screen text, no visible mouth movement for speech",
+        )
+        negative_parts.append(hint)
+
+    negative = ", ".join([p for p in negative_parts if p])
+
+    technical = clip.get("technical", {})
+    duration = int(technical.get("duration_sec", 5) or 5)
+
+    # Resolution label for WAN node (we still pass explicit width/height in technical)
+    size_label = "1080p: 16:9 (1920x1080)"  # hard-coded for now
+    seed = random.randint(0, 2**31 - 1)
+
+    wan_node_id = "2"
+    save_node_id = "7"
+
+    prompt = {
+        wan_node_id: {
+            "inputs": {
+                "audio": None,
+                "model": "wan2.5-t2v-preview",
+                "prompt": positive,
+                "negative_prompt": negative,
+                "size": size_label,
+                "duration": duration,
+                "seed": seed,
+                "control_after_generate": "randomize",
+                "generate_audio": False,
+                "prompt_extend": True,
+                "watermark": False,
+            },
+            "class_type": "WanTextToVideoApi",
+        },
+        save_node_id: {
+            "inputs": {
+                "video": [wan_node_id, 0],
+                "filename_prefix": clip.get("clip_id", "tt_clip"),
+                "format": "auto",
+                "codec": "auto",
+            },
+            "class_type": "SaveVideo",
+        },
+    }
+
+    return prompt
+
+
+# ------------------------------------------------------------
+# Streamlit UI setup
+# ------------------------------------------------------------
+
+st.set_page_config(page_title="Time Trek Clip Builder", layout="wide")
+
+st.title("🚀 TimeTrek Clip Builder")
+st.caption("Create CEFR-tagged cinematic training clips for RunPod / ComfyUI.")
+
+director_presets = load_director_presets()
+director_names = list(director_presets.keys())
+
+# Shared clip metadata in session state (used by all modes)
+if "clip_id" not in st.session_state:
+    st.session_state["clip_id"] = "untitled_clip"
+
+if "clip_type" not in st.session_state:
+    st.session_state["clip_type"] = "flash"
+
+if "cefr_level" not in st.session_state:
+    st.session_state["cefr_level"] = "A1"
+
+if "ai_breakdown" not in st.session_state:
+    st.session_state["ai_breakdown"] = None
+
+if "flash_scene_ai" not in st.session_state:
+    st.session_state["flash_scene_ai"] = None
+
+if "story_text" not in st.session_state:
+    st.session_state["story_text"] = (
+        "Cinematic 1612 Kyoto at dusk. A red torii gate overlooks the city. "
+        "A lone samurai in blue and white hakama walks away from the camera, "
+        "then turns and walks back toward the viewer."
+    )
+
+if "target_phrases_raw" not in st.session_state:
+    st.session_state["target_phrases_raw"] = "Hello, my name is Echo."
+
+if "duration_sec" not in st.session_state:
+    st.session_state["duration_sec"] = 6
+
+if "flash_role" not in st.session_state:
+    st.session_state["flash_role"] = "A1"
+
+# Convenience variables used elsewhere
+clip_id = st.session_state["clip_id"]
+clip_type = st.session_state["clip_type"]
+cefr_level = st.session_state["cefr_level"]
+
+# ============================
+# Writer / Flash / Commit Modes
+# ============================
+writer_tab, flash_tab, commit_tab = st.tabs(
+    [
+        "Writer Mode (script → clips)",
+        "Flash Scene Mode (A1–X)",
+        "Edit & Commit",
+    ]
+)
+
+# ============================
+# Writer Mode – Script → Clip Suggestions (AI)
+# ============================
+with writer_tab:
+    st.markdown("### Writer Mode – Script → Clip Suggestions (AI)")
+    st.caption(
+        "Paste a scene or page here. AI will suggest comic panels or video clips. "
+        "Then you can load one into the clip editor below."
+    )
+
+    long_script = st.text_area(
+        "Full scene script (for AI breakdown)",
+        value=st.session_state.get("long_script", ""),
+        key="long_script",
+        height=160,
+        help="Paste a page or mini-scene here. AI can suggest how to break it into comic panels or video clips.",
+    )
+
+    breakdown_mode = st.radio(
+        "AI breakdown mode",
+        ["Comic book panels (images)", "Video clips"],
+        index=1,
+        key="breakdown_mode",
+        help="Choose whether you want this scene as still images (for comics) or as video clips.",
+    )
+
+    if st.button("✨ Suggest clip breakdown", type="primary"):
+        if not OPENAI_API_KEY or not openai_client:
+            st.error("OPENAI_API_KEY is not set or OpenAI client is unavailable.")
+        else:
+            try:
+                system_msg = (
+                    "You help design visual storyboards for an educational game. "
+                    "Given a scene script, you break it into either video shots or comic panels, "
+                    "returning structured JSON only."
+                )
+
+                user_msg = f"""
+Break the following script into a sequence of {'video clips' if 'Video' in breakdown_mode else 'comic panels'}.
+
+Script:
+{long_script}
+
+Return JSON with this structure:
+
+{{
+  "mode": "video|comic",
+  "estimated_clip_count": 4,
+  "clips": [
+    {{
+      "id": "clip_01",
+      "title": "Short title of this shot/panel",
+      "summary": "What happens visually in this shot/panel.",
+      "suggested_duration_sec": 5,
+      "visual_prompt": "Prompt for a text-to-video or text-to-image model.",
+      "target_phrases": ["optional", "phrases"] 
+    }}
+  ]
+}}
+
+Rules:
+- Use concise titles and summaries.
+- suggested_duration_sec should be between 3 and 12 for video mode.
+- For comic mode, you can still provide suggested_duration_sec but it is optional.
+"""
+
+                with st.spinner("Calling OpenAI to suggest clip breakdown..."):
+                    completion = openai_client.chat.completions.create(
+                        model="gpt-4.1-mini",
+                        response_format={"type": "json_object"},
+                        messages=[
+                            {"role": "system", "content": system_msg},
+                            {"role": "user", "content": user_msg},
+                        ],
+                    )
+
+                content = completion.choices[0].message.content
+                try:
+                    breakdown = json.loads(content)
+                except Exception:
+                    breakdown = {"raw": content}
+
+                st.session_state["ai_breakdown"] = breakdown
+                st.success("AI breakdown generated.")
+
+            except Exception as e:
+                st.error(f"Error calling OpenAI: {e}")
+
+    if st.session_state.get("ai_breakdown"):
+        st.markdown("#### Suggested Clip Breakdown")
+        breakdown = st.session_state["ai_breakdown"]
+        st.json(breakdown)
+
+        clips_list = breakdown.get("clips", []) if isinstance(breakdown, dict) else []
+        if clips_list:
+            options = [f"{i+1}: {c.get('title', f'Clip {i+1}')}" for i, c in enumerate(clips_list)]
+            selected_idx = st.selectbox(
+                "Choose a suggested clip to load into the clip editor",
+                options=list(range(len(options))),
+                format_func=lambda i: options[i],
+                key="ai_clip_choice",
+            )
+
+            if st.button("⬇️ Load selected AI clip into builder"):
+                chosen = clips_list[selected_idx]
+
+                summary = (
+                    chosen.get("visual_prompt")
+                    or chosen.get("summary")
+                    or chosen.get("story_excerpt")
+                    or ""
+                )
+                st.session_state["story_text"] = summary.strip() or st.session_state.get(
+                    "story_text", ""
+                )
+
+                tps = chosen.get("target_phrases") or []
+                if isinstance(tps, list):
+                    st.session_state["target_phrases_raw"] = ", ".join(tps)
+
+                dur = chosen.get("suggested_duration_sec")
+                if isinstance(dur, (int, float)):
+                    dur_int = max(2, min(20, int(dur)))
+                    st.session_state["duration_sec"] = dur_int
+
+                st.success(f"Loaded suggested clip #{selected_idx+1} into the builder.")
+
+
+# ============================
+# Flash Scene Mode – Flash Scene Generator (AI, flash scenes only)
+# ============================
+with flash_tab:
+    if st.session_state.get("clip_type", "flash") != "flash":
+        st.info("Flash Scene Mode is only available when Clip Type is set to 'flash' in the Edit & Commit tab.")
+    else:
+        st.markdown("### Flash Scene Mode – Flash Scene Generator (AI)")
+        st.caption(
+            "Design a full flash mini-scene (A1, A2, A3, F1, F1R, F2, F2R, S, X). "
+            "Then load individual roles into the clip editor below."
+        )
+
+        flash_title = st.text_input(
+            "Flash scene title",
+            value=st.session_state.get("flash_scene_title", ""),
+            key="flash_scene_title",
+            help="High-level name for this flash scene (e.g., 'Dodge the Falling Lanterns').",
+        )
+
+        flash_cefr = st.selectbox(
+            "Flash scene CEFR level",
+            options=["A1", "A2", "B1", "B2", "C1", "C2"],
+            index=["A1", "A2", "B1", "B2", "C1", "C2"].index(cefr_level),
+            key="flash_scene_cefr",
+            help="Overall CEFR level for this flash sequence.",
+        )
+
+        flash_targets_raw = st.text_area(
+            "Flash scene target phrases (comma separated)",
+            value=st.session_state.get("flash_scene_targets_raw", ""),
+            key="flash_scene_targets_raw",
+            height=60,
+            help="Words/phrases you want this flash scene to teach (used across roles).",
+        )
+
+        flash_style_notes = st.text_area(
+            "Flash scene setting / style notes",
+            value=st.session_state.get("flash_scene_style_notes", ""),
+            key="flash_scene_style_notes",
+            height=80,
+            help="Describe the setting, characters, and vibe for the flash scene.",
+        )
+
+        flash_gen_mode = st.radio(
+            "Generation mode",
+            ["Text-only", "Image + CEFR (simple)"],
+            index=0,
+            key="flash_scene_gen_mode",
+            help="Image mode lets you attach a picture conceptually; we still generate text-only prompts for now.",
+        )
+
+        uploaded_image = None
+        image_desc = ""
+        if flash_gen_mode == "Image + CEFR (simple)":
+            uploaded_image = st.file_uploader(
+                "Scene image (optional)",
+                type=["png", "jpg", "jpeg"],
+                key="flash_scene_image",
+            )
+            image_desc = st.text_area(
+                "Image description (what is in the picture?)",
+                value=st.session_state.get("flash_scene_image_desc", ""),
+                key="flash_scene_image_desc",
+                height=80,
+                help="Describe the key elements of the image so AI can weave them into the story.",
+            )
+
+        if st.button("✨ Generate Flash Scene (AI)"):
+            if not OPENAI_API_KEY or not openai_client:
+                st.error("OPENAI_API_KEY is not set or OpenAI client is unavailable.")
+            else:
+                try:
+                    target_phrases_list = [
+                        p.strip()
+                        for p in flash_targets_raw.split(",")
+                        if p.strip()
+                    ]
+
+                    mode_desc = "text-only"
+                    if flash_gen_mode.startswith("Image"):
+                        mode_desc = "image_plus_cefr"
+
+                    image_hint = ""
+                    if image_desc.strip():
+                        image_hint = f"The flash scene should be inspired by this image description: {image_desc.strip()}"
+
+                    system_msg = (
+                        "You are designing a branching 'flash' mini-scene for a language-learning game. "
+                        "The scene consists of fixed roles: A1, A2, A3, F1, F1R, F2, F2R, S, X. "
+                        "You MUST return valid JSON only, no extra commentary."
+                    )
+
+                    user_msg = f"""
+Design a flash scene with CEFR level {flash_cefr} and the following target phrases: {target_phrases_list}.
+
+Scene title: {flash_title}
+Global style/setting notes: {flash_style_notes}
+Generation mode: {mode_desc}.
+{image_hint}
+
+Define the scene as JSON with this structure:
+
+{{
+  "scene_title": "...",
+  "cefr_level": "A1|A2|B1|B2|C1|C2",
+  "global_story": "One-paragraph description of the whole flash mini-story.",
+  "target_phrases": ["..."],
+  "clips": [
+    {{
+      "role": "A1|A2|A3|S|F1|F1R|F2|F2R|X",
+      "title": "Short title",
+      "summary": "What happens visually in this role.",
+      "suggested_duration_sec": 4,
+      "visual_prompt": "A detailed visual prompt suitable for a text-to-video or text-to-image model.",
+      "target_phrases": ["..."]
+    }}
+  ]
+}}
+
+Rules:
+- Include ALL roles: A1, A2, A3, F1, F1R, F2, F2R, S, X (each exactly once).
+- Make sure target phrases appear naturally across the scene.
+- Keep suggested_duration_sec between 3 and 10.
+"""
+
+                    with st.spinner("Calling OpenAI to generate flash scene..."):
+                        completion = openai_client.chat.completions.create(
+                            model="gpt-4.1-mini",
+                            response_format={"type": "json_object"},
+                            messages=[
+                                {"role": "system", "content": system_msg},
+                                {"role": "user", "content": user_msg},
+                            ],
+                        )
+
+                    content = completion.choices[0].message.content
+                    try:
+                        scene = json.loads(content)
+                    except Exception:
+                        scene = {"raw": content}
+
+                    st.session_state["flash_scene_ai"] = scene
+                    st.success("Flash scene generated.")
+
+                except Exception as e:
+                    st.error(f"Error generating flash scene: {e}")
+
+        if st.session_state.get("flash_scene_ai"):
+            st.markdown("#### Flash Scene Structure (AI)")
+            scene = st.session_state["flash_scene_ai"]
+            st.json(scene)
+
+            clips = scene.get("clips", []) if isinstance(scene, dict) else []
+            if clips:
+                def _label(i: int) -> str:
+                    c = clips[i]
+                    role = c.get("role", f"clip_{i+1}")
+                    title = c.get("title", "")
+                    return f"{role}: {title}" if title else role
+
+                selected_idx = st.selectbox(
+                    "Choose flash role to load into clip editor",
+                    options=list(range(len(clips))),
+                    format_func=_label,
+                    key="flash_scene_clip_choice",
+                )
+
+                if st.button("⬇️ Load selected flash role into builder"):
+                    chosen = clips[selected_idx]
+
+                    summary = (
+                        chosen.get("visual_prompt")
+                        or chosen.get("summary")
+                        or ""
+                    )
+                    st.session_state["story_text"] = summary.strip() or st.session_state.get(
+                        "story_text", ""
+                    )
+
+                    tps = chosen.get("target_phrases") or scene.get("target_phrases") or []
+                    if isinstance(tps, list):
+                        st.session_state["target_phrases_raw"] = ", ".join(tps)
+
+                    dur = chosen.get("suggested_duration_sec")
+                    if isinstance(dur, (int, float)):
+                        dur_int = max(2, min(20, int(dur)))
+                        st.session_state["duration_sec"] = dur_int
+
+                    role = chosen.get("role")
+                    if role:
+                        st.session_state["flash_role"] = role
+
+                    st.success(f"Loaded flash role {role or selected_idx+1} into the builder.")
+
+
+# ============================
+# Edit & Commit Mode
+# ============================
+with commit_tab:
+    st.markdown("### Edit & Commit")
+    st.caption(
+        "This is the final clip editor. Writer Mode and Flash Scene Mode can prefill fields, "
+        "but here you name the clip, set its type/CEFR, and then commit it to JSON / RunPod."
+    )
+
+    current_id = st.session_state.get("clip_id", "").strip()
+    suggested_id = current_id
+
+    if not suggested_id:
+        scene_title = st.session_state.get("flash_scene_title") or "clip"
+        role = st.session_state.get("flash_role") or ""
+        base_slug = re.sub(r"[^a-z0-9]+", "_", scene_title.lower()).strip("_")
+        if role:
+            suggested_id = f"{base_slug}_{role}"
+        else:
+            suggested_id = base_slug or "untitled_clip"
+
+    col_meta1, col_meta2 = st.columns(2)
+
+    with col_meta1:
+        st.text_input(
+            "Clip ID (file name, no spaces)",
+            value=suggested_id,
+            key="clip_id",
+            help="Name this specific clip. Auto-suggested from flash scene title/role when available.",
+        )
+
+    with col_meta2:
+        st.selectbox(
+            "Clip Type",
+            options=["flash", "hero", "guild", "regenerate"],
+            index=["flash", "hero", "guild", "regenerate"].index(
+                st.session_state.get("clip_type", clip_type)
+            ),
+            key="clip_type",
+        )
+        st.selectbox(
+            "CEFR Level",
+            options=["A1", "A2", "B1", "B2", "C1", "C2"],
+            index=["A1", "A2", "B1", "B2", "C1", "C2"].index(
+                st.session_state.get("cefr_level", cefr_level)
+            ),
+            key="cefr_level",
+        )
+
+    st.markdown("---")
+    st.caption(
+        "Scroll down to edit the Story / Prompt, Visual & Technical settings, Director style, "
+        "Audio, and Branching. When you're ready, use the JSON preview and actions to save or render."
+    )
+
+# Now the main clip editor sections (shared by all modes)
+col_left, col_right = st.columns([2, 1])
+
+# ============================
+# 2. Story / Prompt
+# ============================
+with col_left:
+    st.markdown("### 2. Story / Prompt")
+
+    story_text = st.text_area(
+        "Story or Prompt (what happens in this clip)",
+        value=st.session_state.get("story_text", ""),
+        key="story_text",
+        height=120,
+    )
+
+    target_phrases_raw = st.text_area(
+        "Target Phrases (comma separated)",
+        value=st.session_state.get("target_phrases_raw", ""),
+        key="target_phrases_raw",
+        height=60,
+        help="Phrases to be assessed or practiced in this scene.",
+    )
+
+    target_phrases = [p.strip() for p in target_phrases_raw.split(",") if p.strip()]
+
+# ============================
+# 3. Visual & Technical
+# ============================
+with col_left:
+    st.markdown("### 3. Visual & Technical Settings")
+
+    col_res, col_fps, col_dur = st.columns([2, 1, 1])
+
+    with col_res:
+        resolution_label = st.selectbox(
+            "Resolution",
+            options=[
+                "1280 x 720 (16:9)",
+                "720 x 1280 (vertical)",
+                "512 x 512 (square)",
+            ],
+            index=0,
+        )
+
+    with col_fps:
+        fps = st.selectbox("FPS", options=[12, 16, 24, 30], index=1)
+
+    with col_dur:
+        duration_sec = st.slider(
+            "Duration (seconds)",
+            min_value=2,
+            max_value=20,
+            value=st.session_state.get("duration_sec", 6),
+            step=1,
+            key="duration_sec",
+        )
+
+    try:
+        base_res = resolution_label.split("(")[0].strip()
+        width_str, height_str = [x.strip() for x in base_res.split("x")]
+        width = int(width_str)
+        height = int(height_str)
+    except Exception:
+        width, height = 1280, 720
+
+# ============================
+# 4. Director's Bible
+# ============================
+with col_right:
+    st.markdown("### 4. Director's Bible")
+
+    selected_director = st.selectbox(
+        "Director Style",
+        options=director_names,
+        index=0,
+    )
+
+    current_profile = director_presets.get(selected_director, {})
+
+    st.markdown("**Base Profile (from preset):**")
+    st.write(current_profile)
+
+    st.markdown("**Override for this clip (optional):**")
+    override_camera = st.text_area(
+        "Camera Movement Override",
+        value="",
+        height=60,
+        placeholder="Leave blank to use preset camera movement.",
+    )
+    override_lighting = st.text_area(
+        "Lighting Override",
+        value="",
+        height=60,
+        placeholder="Leave blank to use preset lighting style.",
+    )
+    override_mood = st.text_area(
+        "Mood / Energy Override",
+        value="",
+        height=60,
+        placeholder="Leave blank to use preset mood.",
+    )
+    override_extra = st.text_area(
+        "Extra Styling Notes",
+        value="",
+        height=60,
+        placeholder="E.g., 'slight film grain, anamorphic bokeh, subtle fog in distance'",
+    )
+
+    st.markdown("---")
+    st.markdown("**Save as New Director Preset**")
+    new_director_name = st.text_input(
+        "New Director Name",
+        value="",
+        placeholder="e.g. Neil Metzger's Fantasy Style",
+    )
+    if st.button("Save New Director Preset"):
+        if new_director_name.strip():
+            new_profile = current_profile.copy()
+            if override_camera.strip():
+                new_profile["camera_movement"] = override_camera.strip()
+            if override_lighting.strip():
+                new_profile["lighting_style"] = override_lighting.strip()
+            if override_mood.strip():
+                new_profile["mood"] = override_mood.strip()
+            if override_extra.strip():
+                new_profile["extra"] = override_extra.strip()
+            save_director_preset(new_director_name.strip(), new_profile)
+            st.success(f"Saved new director preset: {new_director_name.strip()}")
+        else:
+            st.error("Please enter a name for the new director preset.")
+
+# ============================
+# 5. Audio / Speech Options
+# ============================
+with col_right:
+    st.markdown("### 5. Audio & Speech")
+
+    has_spoken_audio = st.checkbox(
+        "This clip will have spoken audio (voice acting / narration)",
+        value=False,
+    )
+    require_lip_sync = st.checkbox(
+        "Require lip sync in video (only if we will inject audio)",
+        value=False,
+    )
+
+    no_speech_prompt_hint = st.text_input(
+        "Negative Prompt Hint for Speech",
+        value="no subtitles, no on-screen text, no visible mouth movement for speech",
+        help="Used to discourage characters from talking when we want silent reaction.",
+    )
+
+# ============================
+# 6. Branching / Navigation
+# ============================
+with col_left:
+    st.markdown("### 6. Branching / Navigation (optional)")
+
+    next_clip_id = st.text_input(
+        "Next clip ID on normal progression",
+        value="",
+        key="branch_next",
+        help="Where should the story go after this clip if nothing special happens?",
+    )
+
+    on_success_clip_id = st.text_input(
+        "On success → clip ID",
+        value="",
+        key="branch_success",
+        help="If some condition marks this as success, go here.",
+    )
+
+    on_fail_clip_id = st.text_input(
+        "On fail → clip ID",
+        value="",
+        key="branch_fail",
+        help="If some condition marks this as fail, go here.",
+    )
+
+# Flash-specific storyboard role / flow
+if st.session_state.get("clip_type", "flash") == "flash":
+    st.markdown("### 6b. Flash Scene Role & Flow")
+
+    flash_role = st.selectbox(
+        "Role within flash scene",
+        ["A1", "A2", "A3", "S", "F1", "F1R", "F2", "F2R", "X"],
+        index=["A1", "A2", "A3", "S", "F1", "F1R", "F2", "F2R", "X"].index(
+            st.session_state.get("flash_role", "A1")
+        ),
+        key="flash_role",
+        help=(
+            "Choose which part of the flash sequence this clip represents:\n"
+            "A1/A2/A3 = main action beats, "
+            "F1/F1R/F2/F2R = failures + retries, S = success, X = scene fail."
+        ),
+    )
+
+    st.info(
+        "Flash flow overview:\n"
+        "• Best path: A1 → A2 → A3 → S → Next Scene\n"
+        "• One fail: A1 → A2 → A3 → F1 → F1R → S → Next Scene\n"
+        "• Two fails + success: A1 → A2 → A3 → F1 → F1R → F2 → F2R → S → Next Scene\n"
+        "• Scene fail: A1 → A2 → A3 → F1 → F1R → F2 → F2R → X (Scene Fail)"
+    )
+
+# ------------------------------------------------------------
+# Build clip JSON in memory
+# ------------------------------------------------------------
+
+director_profile = director_presets.get(selected_director, {}).copy()
+if override_camera.strip():
+    director_profile["camera_movement"] = override_camera.strip()
+if override_lighting.strip():
+    director_profile["lighting_style"] = override_lighting.strip()
+if override_mood.strip():
+    director_profile["mood"] = override_mood.strip()
+if override_extra.strip():
+    director_profile["extra"] = override_extra.strip()
+
+clip = {
+    "clip_id": st.session_state.get("clip_id", clip_id),
+    "clip_type": st.session_state.get("clip_type", clip_type),
+    "cefr_level": st.session_state.get("cefr_level", cefr_level),
+    "story": story_text,
+    "target_phrases": target_phrases,
+    "technical": {
+        "width": width,
+        "height": height,
+        "frame_rate": fps,
+        "duration_sec": st.session_state.get("duration_sec", duration_sec),
+    },
+    "director": {
+        "name": selected_director,
+        "profile": director_profile,
+    },
+    "audio": {
+        "has_spoken_audio": has_spoken_audio,
+        "require_lip_sync": require_lip_sync,
+        "no_speech_prompt_hint": no_speech_prompt_hint,
+    },
+    "branching": {
+        "next": next_clip_id or None,
+        "on_success": on_success_clip_id or None,
+        "on_fail": on_fail_clip_id or None,
+    },
+    "flash_role": st.session_state.get("flash_role") if st.session_state.get("clip_type") == "flash" else None,
+}
+
+render_instructions = {
+    "engine": "wan2.5",
+    "comfy_workflow_template": "Wan_TT_Base",
+    "clip_id": clip["clip_id"],
+    "expected_output": f"{clip['clip_id']}.mp4",
+    "notes": "WAN text-to-video via WanTextToVideoApi + SaveVideo.",
+}
+
+# ------------------------------------------------------------
+# UI: Preview + actions
+# ------------------------------------------------------------
+
+st.markdown("### 7. Clip JSON Preview")
+st.json(clip)
+
+st.markdown("### 8. Render Instructions (for ComfyUI)")
+st.code(json.dumps(render_instructions, ensure_ascii=False, indent=2), language="json")
+
+st.markdown("### 9. Actions")
+
+col_save, col_runpod = st.columns(2)
+
+with col_save:
+    if st.button("💾 Save Clip JSON"):
+        cid = clip["clip_id"]
+        if not cid.strip():
+            st.error("Clip ID is required to save.")
+        else:
+            out_path = CLIPS_DIR / f"{cid}.json"
+            try:
+                with out_path.open("w", encoding="utf-8") as f:
+                    json.dump(clip, f, ensure_ascii=False, indent=2)
+                st.success(f"Saved clip to {out_path}")
+            except Exception as e:
+                st.error(f"Error saving clip JSON: {e}")
+
+with col_runpod:
+    if st.button("🚀 Send to RunPod / ComfyUI"):
+        cid = clip["clip_id"]
+        if not cid.strip():
+            st.error("Clip ID is required before sending.")
+        else:
+            try:
+                comfy_prompt = build_comfy_prompt_from_clip(clip)
+                payload = {"prompt": comfy_prompt}
+
+                st.write("Sending prompt to Render API...")
+                resp = requests.post(
+                    f"{RUNPOD_API_URL}/render",
+                    json=payload,
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                st.success(f"Sent to RunPod. Client ID: {data.get('client_id')}")
+                st.json(data)
+            except Exception as e:
+                st.error(f"Error sending to RunPod: {e}")

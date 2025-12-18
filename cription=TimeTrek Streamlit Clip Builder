@@ -1,0 +1,17 @@
+[0;1;34m# /etc/systemd/system/timetrek.service[0m
+[Unit]
+Description=TimeTrek Streamlit Clip Builder
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+WorkingDirectory=/opt/timetrek/app
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
